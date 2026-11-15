@@ -20,10 +20,10 @@ Command: `python -m tools.build_rem001_gate1_maps construction --write`
 
 | field | value |
 | --- | --- |
-| generated_from_commit | `93bdd3c4a99aeab1b6098cfffe497eb0a322299e` |
-| generated_from_tree | `02fd85f13474e0a1b776617f66dfe2d4566b04c6` |
+| generated_from_commit | `5892f3f95e2ae43e53a2f5b5174d66a999f936b4` |
+| generated_from_tree | `3e604e98f4bdcbc8d0fb436ca1a321d38b37ad56` |
 | tracked_working_tree_clean | False |
-| modified_tracked_paths_at_generation | ['core/risk_engine.py', 'core/risk_state_store.py', 'ore/execution_manager.py', 'packaging/REM-001_RUNTIME_CONSTRUCTION_PATHS.md', 'packaging/REM-001_STATE_AUTHORITY_MAP.md', 'tests/test_task029_review_fixes.py', 'tests/test_task030_forex_replay.py', 'tools/forex_replay.py', 'tools/reconcile_execution_authorities.py', 'web_app.py'] |
+| modified_tracked_paths_at_generation | ['ocs/operations/RECOVERY_RUNBOOK.md', 'tools/reconcile_execution_authorities.py'] |
 
 ## Analysis
 

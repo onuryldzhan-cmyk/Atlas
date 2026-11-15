@@ -404,6 +404,7 @@ def reconcile(
     risk_state_file: str = DEFAULT_RISK_STATE_FILE,
     execution_mode: str | None = None,
     instrument_rules: InstrumentRuleset | None = None,
+    market: str | None = None,
 ) -> ReconciliationResult:
     """Inspect one state directory's execution authorities; repair only if proven.
 
@@ -417,6 +418,13 @@ def reconcile(
     PREPARED entry (see the module docstring); ``None`` and ``"LIVE"`` refuse
     every unresolved entry exactly as before. ``instrument_rules`` overrides
     the checked-in config for the re-derivation class only (tests).
+
+    ``market`` (T031-R1) is the market the operator states for this directory:
+    ``"FOREX"`` makes the re-derivation class read the forex instrument rules
+    the FOREX runtime loads; ``None`` and ``"CRYPTO"`` read the crypto rules,
+    exactly as before. It is never inferred from the directory. Whichever
+    ruleset is read, a re-derivation still requires the rule's digest to equal
+    the one recorded on the trade's own risk approval.
     """
     directory = Path(state_directory)
     rendered_directory = str(directory)
@@ -428,6 +436,13 @@ def reconcile(
         except ValueError:
             return ReconciliationResult(
                 ReconciliationOutcome.STATE_INVALID, "EXECUTION_MODE_INVALID", rendered_directory,
+            )
+
+    if market is not None:
+        market = str(market).strip().upper()
+        if market not in RECOVERY_MARKETS:
+            return ReconciliationResult(
+                ReconciliationOutcome.STATE_INVALID, "MARKET_INVALID", rendered_directory,
             )
 
     if not directory.is_dir():
@@ -557,6 +572,7 @@ def reconcile(
                 closed_file=closed_file, reservation_file=reservation_file,
                 reservation_archive_file=reservation_archive_file, audit_file=audit_file,
                 risk_state_file=risk_state_file, instrument_rules=instrument_rules,
+                market=market,
             )
             if isinstance(planned, _RecoveryPlan):
                 recovery_plan = planned
@@ -909,6 +925,7 @@ def _classify_paper_recovery(
     audit_file: str,
     risk_state_file: str,
     instrument_rules: InstrumentRuleset | None,
+    market: str | None = None,
 ) -> _RecoveryPlan:
     # The runtime halts on the first unresolved entry, so a crash leaves one.
     # Several at once is not a state this recovery can reason about.
@@ -1087,7 +1104,7 @@ def _classify_paper_recovery(
         directory=directory, request_payload=request, request_id=request_id,
         prepared_at=entry.get("prepared_at"),
         symbol=symbol, transition=transition, audit_file=audit_file,
-        instrument_rules=instrument_rules,
+        instrument_rules=instrument_rules, market=market,
     )
     settled_amount = None
     if reservation_required:
@@ -1127,13 +1144,22 @@ def _classify_paper_recovery(
     )
 
 
-def _load_checked_in_instrument_rules() -> InstrumentRuleset:
-    # Imported lazily: the composition root owns the canonical path, and only
-    # the re-derivation class ever needs it.
-    from core.application import DEFAULT_INSTRUMENT_RULES_PATH
+RECOVERY_MARKETS = ("CRYPTO", "FOREX")
+
+
+def _load_checked_in_instrument_rules(market: str | None = None) -> InstrumentRuleset:
+    # Imported lazily: the composition root owns the canonical paths, and only
+    # the re-derivation class ever needs them. T031-R1: the FOREX runtime loads
+    # its own rules file, so its recovery must read that file too. The paths
+    # are read at call time, as the composition root reads them.
+    import core.application as application
     from core.instrument_rules import load_instrument_ruleset
 
-    return load_instrument_ruleset(DEFAULT_INSTRUMENT_RULES_PATH)
+    if market is None or market == "CRYPTO":
+        return load_instrument_ruleset(application.DEFAULT_INSTRUMENT_RULES_PATH)
+    if market == "FOREX":
+        return load_instrument_ruleset(application.FOREX_INSTRUMENT_RULES_PATH)
+    raise ValueError("UNKNOWN_MARKET")
 
 
 def _derive_paper_result(
@@ -1146,6 +1172,7 @@ def _derive_paper_result(
     transition: InterruptedTransition,
     audit_file: str,
     instrument_rules: InstrumentRuleset | None,
+    market: str | None = None,
 ) -> tuple[ExecutionResult, dict[str, Any]]:
     """Re-derive the paper fill an interrupted application was settling.
 
@@ -1165,7 +1192,10 @@ def _derive_paper_result(
     """
     unavailable = _RecoveryRefused("RECOVERY_DERIVATION_UNAVAILABLE")
     try:
-        ruleset = instrument_rules if instrument_rules is not None else _load_checked_in_instrument_rules()
+        ruleset = (
+            instrument_rules if instrument_rules is not None
+            else _load_checked_in_instrument_rules(market)
+        )
         rules = ruleset.get(symbol)
     except Exception as exc:
         raise unavailable from exc
@@ -1814,6 +1844,12 @@ def build_parser() -> argparse.ArgumentParser:
              "durable evidence; omitted or LIVE, unresolved entries are refused.",
     )
     parser.add_argument(
+        "--market", choices=list(RECOVERY_MARKETS), type=str.upper, default=None,
+        help="The market of this state directory. FOREX makes the recovery of "
+             "a trade interrupted inside the book apply read the forex "
+             "instrument rules; omitted or CRYPTO, the crypto rules are read.",
+    )
+    parser.add_argument(
         "--json", action="store_true", dest="as_json",
         help="Emit a structured JSON result instead of the human line.",
     )
@@ -1881,7 +1917,7 @@ def main(argv: list[str] | None = None) -> int:
 
     result = reconcile(
         arguments.state_directory, apply=arguments.apply,
-        execution_mode=arguments.execution_mode,
+        execution_mode=arguments.execution_mode, market=arguments.market,
     )
     exit_code = _exit_code(result)
     rendered = (
