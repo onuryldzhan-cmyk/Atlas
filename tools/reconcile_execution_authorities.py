@@ -198,7 +198,13 @@ from core.capital_reservation import (  # noqa: E402
 )
 from core.execution_idempotency_store import ExecutionIdempotencyStore  # noqa: E402
 from core.execution_manager import ExecutionManager  # noqa: E402
-from core.execution_models import ExecutionRequest, ExecutionResult  # noqa: E402
+from core.execution_models import (  # noqa: E402
+    ExecutionRequest,
+    ExecutionResult,
+    normalize_position_side,
+    opens_risk,
+    reduces_risk,
+)
 from core.execution_portfolio_foundation import (  # noqa: E402
     SETTLEMENT_CONTEXT_PRECISION,
     AppliedExecutionArchiveConflictError,
@@ -210,6 +216,7 @@ from core.execution_portfolio_foundation import (  # noqa: E402
     InterruptedTransition,
     InterruptedTransitionError,
     abandon_interrupted_transition,
+    book_leverage,
     complete_interrupted_transition,
     inspect_interrupted_transition,
 )
@@ -397,6 +404,7 @@ def reconcile(
     risk_state_file: str = DEFAULT_RISK_STATE_FILE,
     execution_mode: str | None = None,
     instrument_rules: InstrumentRuleset | None = None,
+    market: str | None = None,
 ) -> ReconciliationResult:
     """Inspect one state directory's execution authorities; repair only if proven.
 
@@ -410,6 +418,13 @@ def reconcile(
     PREPARED entry (see the module docstring); ``None`` and ``"LIVE"`` refuse
     every unresolved entry exactly as before. ``instrument_rules`` overrides
     the checked-in config for the re-derivation class only (tests).
+
+    ``market`` (T031-R1) is the market the operator states for this directory:
+    ``"FOREX"`` makes the re-derivation class read the forex instrument rules
+    the FOREX runtime loads; ``None`` and ``"CRYPTO"`` read the crypto rules,
+    exactly as before. It is never inferred from the directory. Whichever
+    ruleset is read, a re-derivation still requires the rule's digest to equal
+    the one recorded on the trade's own risk approval.
     """
     directory = Path(state_directory)
     rendered_directory = str(directory)
@@ -421,6 +436,13 @@ def reconcile(
         except ValueError:
             return ReconciliationResult(
                 ReconciliationOutcome.STATE_INVALID, "EXECUTION_MODE_INVALID", rendered_directory,
+            )
+
+    if market is not None:
+        market = str(market).strip().upper()
+        if market not in RECOVERY_MARKETS:
+            return ReconciliationResult(
+                ReconciliationOutcome.STATE_INVALID, "MARKET_INVALID", rendered_directory,
             )
 
     if not directory.is_dir():
@@ -550,6 +572,7 @@ def reconcile(
                 closed_file=closed_file, reservation_file=reservation_file,
                 reservation_archive_file=reservation_archive_file, audit_file=audit_file,
                 risk_state_file=risk_state_file, instrument_rules=instrument_rules,
+                market=market,
             )
             if isinstance(planned, _RecoveryPlan):
                 recovery_plan = planned
@@ -581,6 +604,7 @@ def reconcile(
             FinancialStateStore(directory / financial_state_file),
             applied_archive=applied_store,
             closed_archive=ClosedPositionArchiveStore(directory / closed_file),
+            leverage=None,   # Task 025: operator recovery keeps the book's own leverage (schema 2 or 3)
         )
         book_ready = foundation.ready
 
@@ -760,8 +784,12 @@ def _verify_repair(
         if isinstance(entry, Mapping)
         and str(entry.get("state", "")).strip().upper() == CommitOutcome.COMMITTED.value
     ]
+    # Task 026: the adapter's domain is a LONG open (a BUY on the LONG side); a short open (a SELL) or a cover
+    # (a BUY on the SHORT side) is outside it exactly as a SELL is.
     committed_actions = {
-        str(result.get("action", "")).strip().upper() for result in committed_results
+        (str(result.get("action", "")).strip().upper(),
+         str(result.get("position_side") or "LONG").strip().upper())
+        for result in committed_results
     }
     # A result recovered from applied-execution evidence (F-1) deliberately
     # carries no fill figures - they were never durably recorded and are not
@@ -773,7 +801,7 @@ def _verify_repair(
         == RecoveryClass.COMMIT_APPLIED_EVIDENCE.value
         for result in committed_results
     )
-    if committed_actions <= {"BUY"} and not recovered_present:
+    if committed_actions <= {("BUY", "LONG")} and not recovered_present:
         try:
             CanonicalExecutionEvidenceAdapter(verified_journal, verified)()
         except IntegrityViolation:
@@ -897,6 +925,7 @@ def _classify_paper_recovery(
     audit_file: str,
     risk_state_file: str,
     instrument_rules: InstrumentRuleset | None,
+    market: str | None = None,
 ) -> _RecoveryPlan:
     # The runtime halts on the first unresolved entry, so a crash leaves one.
     # Several at once is not a state this recovery can reason about.
@@ -929,7 +958,12 @@ def _classify_paper_recovery(
     symbol = str(request.get("symbol", "")).strip().upper()
     if action not in ("BUY", "SELL") or not symbol:
         raise _RecoveryRefused("RECOVERY_EVIDENCE_AMBIGUOUS")
-    reservation_required = action == "BUY" and not bool(request.get("reduce_only"))
+    # Task 026: the prepared request carries its position side (absent = LONG); a short opens with a SELL
+    try:
+        side = normalize_position_side(request.get("position_side"))
+    except ValueError:
+        raise _RecoveryRefused("RECOVERY_EVIDENCE_AMBIGUOUS") from None
+    reservation_required = opens_risk(action, side) and not bool(request.get("reduce_only"))
 
     ledger = _reservation_ledger(directory, reservation_file, reservation_archive_file)
     reservation = ledger.get(request_id) if ledger is not None else None
@@ -951,7 +985,7 @@ def _classify_paper_recovery(
         # The book is not mid-transition: whether this request was applied
         # is answered by the applied-execution authority directly.
         foundation = ExecutionPortfolioFoundation(
-            store, applied_archive=applied_store, closed_archive=closed_store,
+            store, applied_archive=applied_store, closed_archive=closed_store, leverage=None,
         )
         if not foundation.ready:
             raise _RecoveryRefused("RECOVERY_AUTHORITY_UNREADABLE")
@@ -994,7 +1028,8 @@ def _classify_paper_recovery(
             accounting, redo = _plan_risk_accounting(
                 directory=directory, audit_file=audit_file, risk_state_file=risk_state_file,
                 request_id=request_id, action=action, symbol=symbol,
-                execution_id=applied.execution_id, rederivation=False,
+                execution_id=applied.execution_id, rederivation=False, position_side=side,
+                financial_store=store,
             )
             _require_redo_book(foundation, applied_store, request_id, redo)
             return _RecoveryPlan(
@@ -1026,7 +1061,8 @@ def _classify_paper_recovery(
         accounting, redo = _plan_risk_accounting(
             directory=directory, audit_file=audit_file, risk_state_file=risk_state_file,
             request_id=request_id, action=action, symbol=symbol,
-            execution_id=applied.execution_id, rederivation=False,
+            execution_id=applied.execution_id, rederivation=False, position_side=side,
+            financial_store=store,
         )
         _require_redo_book(foundation, applied_store, request_id, redo)
         return _RecoveryPlan(
@@ -1068,7 +1104,7 @@ def _classify_paper_recovery(
         directory=directory, request_payload=request, request_id=request_id,
         prepared_at=entry.get("prepared_at"),
         symbol=symbol, transition=transition, audit_file=audit_file,
-        instrument_rules=instrument_rules,
+        instrument_rules=instrument_rules, market=market,
     )
     settled_amount = None
     if reservation_required:
@@ -1088,7 +1124,8 @@ def _classify_paper_recovery(
     accounting, _ = _plan_risk_accounting(
         directory=directory, audit_file=audit_file, risk_state_file=risk_state_file,
         request_id=request_id, action=action, symbol=symbol,
-        execution_id=transition.execution_id, rederivation=True,
+        execution_id=transition.execution_id, rederivation=True, position_side=side,
+        financial_store=store,
     )
     accounting_before = None
     if accounting is RiskAccounting.RECORD:
@@ -1107,13 +1144,22 @@ def _classify_paper_recovery(
     )
 
 
-def _load_checked_in_instrument_rules() -> InstrumentRuleset:
-    # Imported lazily: the composition root owns the canonical path, and only
-    # the re-derivation class ever needs it.
-    from core.application import DEFAULT_INSTRUMENT_RULES_PATH
+RECOVERY_MARKETS = ("CRYPTO", "FOREX")
+
+
+def _load_checked_in_instrument_rules(market: str | None = None) -> InstrumentRuleset:
+    # Imported lazily: the composition root owns the canonical paths, and only
+    # the re-derivation class ever needs them. T031-R1: the FOREX runtime loads
+    # its own rules file, so its recovery must read that file too. The paths
+    # are read at call time, as the composition root reads them.
+    import core.application as application
     from core.instrument_rules import load_instrument_ruleset
 
-    return load_instrument_ruleset(DEFAULT_INSTRUMENT_RULES_PATH)
+    if market is None or market == "CRYPTO":
+        return load_instrument_ruleset(application.DEFAULT_INSTRUMENT_RULES_PATH)
+    if market == "FOREX":
+        return load_instrument_ruleset(application.FOREX_INSTRUMENT_RULES_PATH)
+    raise ValueError("UNKNOWN_MARKET")
 
 
 def _derive_paper_result(
@@ -1126,6 +1172,7 @@ def _derive_paper_result(
     transition: InterruptedTransition,
     audit_file: str,
     instrument_rules: InstrumentRuleset | None,
+    market: str | None = None,
 ) -> tuple[ExecutionResult, dict[str, Any]]:
     """Re-derive the paper fill an interrupted application was settling.
 
@@ -1145,7 +1192,10 @@ def _derive_paper_result(
     """
     unavailable = _RecoveryRefused("RECOVERY_DERIVATION_UNAVAILABLE")
     try:
-        ruleset = instrument_rules if instrument_rules is not None else _load_checked_in_instrument_rules()
+        ruleset = (
+            instrument_rules if instrument_rules is not None
+            else _load_checked_in_instrument_rules(market)
+        )
         rules = ruleset.get(symbol)
     except Exception as exc:
         raise unavailable from exc
@@ -1187,6 +1237,16 @@ def _derive_paper_result(
     ):
         raise unavailable
 
+    # Registry v5.23: re-derive with the paper fee rate the original
+    # execution recorded on its approval; absent means the historical
+    # fee-free contract. A malformed rate makes derivation unavailable.
+    try:
+        paper_fee_rate = Decimal(str(details.get("paper_fee_rate", "0")))
+    except Exception as exc:
+        raise unavailable from exc
+    if not paper_fee_rate.is_finite() or not Decimal("0") <= paper_fee_rate < Decimal("1"):
+        raise unavailable
+
     try:
         request = ExecutionRequest.from_dict(dict(request_payload))
     except Exception as exc:
@@ -1199,6 +1259,7 @@ def _derive_paper_result(
             scratch_path = Path(scratch)
             manager = ExecutionManager(
                 mode=ExecutionManager.MODE_PAPER,
+                paper_fee_rate=paper_fee_rate,
                 idempotency_store=ExecutionIdempotencyStore(scratch_path / "idempotency.jsonl"),
                 transaction_journal=ExecutionTransactionJournal(scratch_path / "journal.jsonl"),
                 audit_store=AuditEventStore(scratch_path / "audit.jsonl"),
@@ -1267,9 +1328,17 @@ def _risk_state_key(value: Mapping[str, Any]) -> tuple[Any, ...]:
         datetime.fromisoformat(str(value["accounting_day_utc"])).date(),
         Decimal(str(value["realized_daily_pnl"])), Decimal(str(value["peak_equity"])),
         Decimal(str(value["current_equity"])), str(value["policy_version"]),
+        JsonRiskStateStore._depleted_marker(dict(value)),
     )
     return (state.accounting_day_utc, state.realized_daily_pnl, state.peak_equity,
-            state.current_equity, state.policy_version)
+            state.current_equity, state.policy_version, state.depleted)
+
+
+def _risk_store_kwargs(leverage: Any) -> dict[str, bool]:
+    """T029-F1 (owner 2026-11-13): only a leveraged book's accounting state may carry an equity at or below zero.
+    For a cash book the store is called exactly as before, and still refuses one."""
+    leveraged = isinstance(leverage, int) and not isinstance(leverage, bool) and leverage > 1
+    return {"allow_non_positive_equity": True} if leveraged else {}
 
 
 def _latest_accounting_prepared(audit: AuditEventStore, request_id: str) -> Any | None:
@@ -1290,6 +1359,8 @@ def _plan_risk_accounting(
     symbol: str,
     execution_id: str,
     rederivation: bool,
+    position_side: str = "LONG",
+    financial_store: FinancialStateStore | None = None,
 ) -> tuple[RiskAccounting, Mapping[str, Any] | None]:
     """Whether a recovered COMMITTED request's realized result is booked.
 
@@ -1300,7 +1371,7 @@ def _plan_risk_accounting(
     write-ahead record against the stored state (see the module docstring).
     Refuses rather than guessing, and before anything is written.
     """
-    if action != "SELL":
+    if not reduces_risk(action, position_side):   # Task 026: a cover (BUY on the SHORT side) is booked too
         return RiskAccounting.NOT_APPLICABLE, None
 
     audit_path = directory / audit_file
@@ -1312,8 +1383,13 @@ def _plan_risk_accounting(
         if not audit.loaded:
             raise ValueError("audit log not loaded")
         latest = _latest_accounting_prepared(audit, request_id)
+        leverage = (
+            book_leverage(financial_store.load(allow_transition=True))
+            if financial_store is not None else 1
+        )
         stored = JsonRiskStateStore(directory / risk_state_file).load(
             expected_policy_version=RiskPolicy.version, today_utc=today,
+            **_risk_store_kwargs(leverage),
         )
     except Exception as exc:
         raise _RecoveryRefused("RECOVERY_AUTHORITY_UNREADABLE") from exc
@@ -1497,7 +1573,9 @@ def _book_risk_accounting(
                 success=True, status="PAPER_EXECUTED",
                 execution_id=str(redo["execution_id"]),
                 position_id=str(redo["position_id"]),
-                symbol=request.symbol, action="SELL",
+                # Task 026: a cover is a BUY on the SHORT side
+                symbol=request.symbol, action="BUY" if request.position_side == "SHORT" else "SELL",
+                position_side=request.position_side,
             )
             before = _redo_before(after, redo, request.symbol)
         else:
@@ -1526,6 +1604,7 @@ def _book_risk_accounting(
             booked = store.load(
                 expected_policy_version=RiskPolicy.version,
                 today_utc=datetime.now(UTC).date(),
+                **_risk_store_kwargs(after.get("leverage")),
             )
             if _risk_state_key(booked.to_dict()) != _risk_state_key(redo["new_state"]):
                 raise ValueError("REDO_DID_NOT_REPRODUCE_THE_PREPARED_STATE")
@@ -1588,7 +1667,7 @@ def _execute_recovery(
             )
         if plan.risk_accounting is RiskAccounting.RECORD:
             after = completed if completed is not None else ExecutionPortfolioFoundation(
-                store, applied_archive=applied_store, closed_archive=closed_store,
+                store, applied_archive=applied_store, closed_archive=closed_store, leverage=None,
             ).snapshot()
             _book_risk_accounting(
                 plan, journal=journal, directory=directory, audit_file=audit_file,
@@ -1661,6 +1740,7 @@ def _verify_recovery(
             FinancialStateStore(directory / financial_state_file),
             applied_archive=applied_store,
             closed_archive=ClosedPositionArchiveStore(directory / closed_file),
+            leverage=None,   # Task 025: operator recovery keeps the book's own leverage (schema 2 or 3)
         )
         if not foundation.ready:
             return failed
@@ -1697,6 +1777,7 @@ def _verify_recovery(
                 stored = JsonRiskStateStore(directory / risk_state_file).load(
                     expected_policy_version=RiskPolicy.version,
                     today_utc=datetime.now(UTC).date(),
+                    **_risk_store_kwargs(foundation.snapshot()["leverage"]),
                 )
                 if latest is None or _risk_state_key(stored.to_dict()) != _risk_state_key(
                     (latest.payload or {})["new_state"]
@@ -1761,6 +1842,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="The runtime execution mode of this state directory. Only PAPER "
              "enables recovery of an interrupted PREPARED journal entry from "
              "durable evidence; omitted or LIVE, unresolved entries are refused.",
+    )
+    parser.add_argument(
+        "--market", choices=list(RECOVERY_MARKETS), type=str.upper, default=None,
+        help="The market of this state directory. FOREX makes the recovery of "
+             "a trade interrupted inside the book apply read the forex "
+             "instrument rules; omitted or CRYPTO, the crypto rules are read.",
     )
     parser.add_argument(
         "--json", action="store_true", dest="as_json",
@@ -1830,7 +1917,7 @@ def main(argv: list[str] | None = None) -> int:
 
     result = reconcile(
         arguments.state_directory, apply=arguments.apply,
-        execution_mode=arguments.execution_mode,
+        execution_mode=arguments.execution_mode, market=arguments.market,
     )
     exit_code = _exit_code(result)
     rendered = (
