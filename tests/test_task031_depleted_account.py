@@ -490,3 +490,56 @@ def test_the_dashboard_still_calls_a_cash_book_s_non_positive_equity_invalid(tmp
     runtime.portfolio_foundation = book(tmp_path, 2)
     _, leveraged = web_app._risk_accounting_payload(runtime)
     assert leveraged["accounting_day"]["state"] == "ACCOUNT_DEPLETED"
+
+
+# ---------------------------------------------------------------- re-audit R4: recovery cases not yet pinned
+
+
+def test_a_crash_on_the_close_that_lifts_a_latched_account_above_zero_keeps_the_latch(tmp_path, monkeypatch):
+    # the redo of a write-ahead record whose new state is positive AND carries the marker
+    directory, app = crash_app(tmp_path, monkeypatch)
+    open_long_and_short(app)
+    assert close(app, "GBPUSD", 13.0, "c-1")["status"] == "PAPER_EXECUTED"
+    with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
+        _crash_on(patch, app.risk_state_store, "save")
+        close(app, "EURUSD", 12.5, "x-1")
+    outcome, app = recover_and_restart(directory)
+    try:
+        assert str(getattr(outcome.risk_accounting, "value", outcome.risk_accounting)) == "RECORD"
+        state = stored(app)
+        assert D(state["current_equity"]) > D("9000") and state["depleted"] == "true"
+        assert app.portfolio_foundation.snapshot()["positions"] == {}
+        yesterday(app)
+        assert order(app, "BUY", "n-1")["reason"] == "ACCOUNT_DEPLETED"
+    finally:
+        app.stop()
+
+
+def test_recovery_run_twice_changes_nothing_the_second_time(tmp_path, monkeypatch):
+    directory, app = crash_app(tmp_path, monkeypatch)
+    open_long_and_short(app)
+    with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
+        _crash_on(patch, app.risk_state_store, "save")
+        close(app, "GBPUSD", 13.0, "c-1")
+    assert reconcile(directory, apply=True, execution_mode="PAPER").outcome.value == "RECOVERED"
+    before = {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
+    again = reconcile(directory, apply=True, execution_mode="PAPER")
+    assert again.outcome.value == "AUTHORITIES_AGREE", again
+    assert {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()} == before
+
+
+def test_a_crash_on_a_losing_close_of_an_already_depleted_account_books_that_loss_once(tmp_path, monkeypatch):
+    # the close has a result of its own (EURUSD sold at 1.00, a loss), so a booking that was skipped or doubled shows
+    directory, app = crash_app(tmp_path, monkeypatch)
+    open_long_and_short(app)
+    assert close(app, "GBPUSD", 13.0, "c-1")["status"] == "PAPER_EXECUTED"
+    with monkeypatch.context() as patch, pytest.raises(SimulatedCrash):
+        _crash_on(patch, app.risk_state_store, "save")
+        close(app, "EURUSD", 1.00, "x-1")
+    _, app = recover_and_restart(directory)
+    try:
+        equity = app.portfolio_foundation.snapshot()["equity"]
+        assert equity < D("-1700") and D(stored(app)["current_equity"]) == equity
+        assert D(stored(app)["realized_daily_pnl"]) == equity - D("10000") and stored(app)["depleted"] == "true"
+    finally:
+        app.stop()
