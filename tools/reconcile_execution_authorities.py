@@ -216,6 +216,7 @@ from core.execution_portfolio_foundation import (  # noqa: E402
     InterruptedTransition,
     InterruptedTransitionError,
     abandon_interrupted_transition,
+    book_leverage,
     complete_interrupted_transition,
     inspect_interrupted_transition,
 )
@@ -1011,6 +1012,7 @@ def _classify_paper_recovery(
                 directory=directory, audit_file=audit_file, risk_state_file=risk_state_file,
                 request_id=request_id, action=action, symbol=symbol,
                 execution_id=applied.execution_id, rederivation=False, position_side=side,
+                financial_store=store,
             )
             _require_redo_book(foundation, applied_store, request_id, redo)
             return _RecoveryPlan(
@@ -1043,6 +1045,7 @@ def _classify_paper_recovery(
             directory=directory, audit_file=audit_file, risk_state_file=risk_state_file,
             request_id=request_id, action=action, symbol=symbol,
             execution_id=applied.execution_id, rederivation=False, position_side=side,
+            financial_store=store,
         )
         _require_redo_book(foundation, applied_store, request_id, redo)
         return _RecoveryPlan(
@@ -1105,6 +1108,7 @@ def _classify_paper_recovery(
         directory=directory, audit_file=audit_file, risk_state_file=risk_state_file,
         request_id=request_id, action=action, symbol=symbol,
         execution_id=transition.execution_id, rederivation=True, position_side=side,
+        financial_store=store,
     )
     accounting_before = None
     if accounting is RiskAccounting.RECORD:
@@ -1294,9 +1298,17 @@ def _risk_state_key(value: Mapping[str, Any]) -> tuple[Any, ...]:
         datetime.fromisoformat(str(value["accounting_day_utc"])).date(),
         Decimal(str(value["realized_daily_pnl"])), Decimal(str(value["peak_equity"])),
         Decimal(str(value["current_equity"])), str(value["policy_version"]),
+        JsonRiskStateStore._depleted_marker(dict(value)),
     )
     return (state.accounting_day_utc, state.realized_daily_pnl, state.peak_equity,
-            state.current_equity, state.policy_version)
+            state.current_equity, state.policy_version, state.depleted)
+
+
+def _risk_store_kwargs(leverage: Any) -> dict[str, bool]:
+    """T029-F1 (owner 2026-11-13): only a leveraged book's accounting state may carry an equity at or below zero.
+    For a cash book the store is called exactly as before, and still refuses one."""
+    leveraged = isinstance(leverage, int) and not isinstance(leverage, bool) and leverage > 1
+    return {"allow_non_positive_equity": True} if leveraged else {}
 
 
 def _latest_accounting_prepared(audit: AuditEventStore, request_id: str) -> Any | None:
@@ -1318,6 +1330,7 @@ def _plan_risk_accounting(
     execution_id: str,
     rederivation: bool,
     position_side: str = "LONG",
+    financial_store: FinancialStateStore | None = None,
 ) -> tuple[RiskAccounting, Mapping[str, Any] | None]:
     """Whether a recovered COMMITTED request's realized result is booked.
 
@@ -1340,8 +1353,13 @@ def _plan_risk_accounting(
         if not audit.loaded:
             raise ValueError("audit log not loaded")
         latest = _latest_accounting_prepared(audit, request_id)
+        leverage = (
+            book_leverage(financial_store.load(allow_transition=True))
+            if financial_store is not None else 1
+        )
         stored = JsonRiskStateStore(directory / risk_state_file).load(
             expected_policy_version=RiskPolicy.version, today_utc=today,
+            **_risk_store_kwargs(leverage),
         )
     except Exception as exc:
         raise _RecoveryRefused("RECOVERY_AUTHORITY_UNREADABLE") from exc
@@ -1556,6 +1574,7 @@ def _book_risk_accounting(
             booked = store.load(
                 expected_policy_version=RiskPolicy.version,
                 today_utc=datetime.now(UTC).date(),
+                **_risk_store_kwargs(after.get("leverage")),
             )
             if _risk_state_key(booked.to_dict()) != _risk_state_key(redo["new_state"]):
                 raise ValueError("REDO_DID_NOT_REPRODUCE_THE_PREPARED_STATE")
@@ -1728,6 +1747,7 @@ def _verify_recovery(
                 stored = JsonRiskStateStore(directory / risk_state_file).load(
                     expected_policy_version=RiskPolicy.version,
                     today_utc=datetime.now(UTC).date(),
+                    **_risk_store_kwargs(foundation.snapshot()["leverage"]),
                 )
                 if latest is None or _risk_state_key(stored.to_dict()) != _risk_state_key(
                     (latest.payload or {})["new_state"]

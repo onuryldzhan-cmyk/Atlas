@@ -5,10 +5,12 @@ spread, session, margin book at 1:2, shorts) and must never present its output a
 
 from __future__ import annotations
 
+import json
 import lzma
 import struct
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
+from pathlib import Path
 
 import pytest
 
@@ -406,3 +408,239 @@ def test_the_history_and_the_output_must_stay_outside_the_repository(tmp_path, c
             fx.main([*argv, "--first", "2026-10-28", "--last", "2026-10-28"], opener=lambda url: b"")
     assert "outside the repository" in capsys.readouterr().err
     assert not inside.exists()
+
+
+# ---------------------------------------------------------------- MetaTrader 5 export (owner 2026-11-13)
+
+MT5_HEAD = "\t".join(fx.MT5_HEADER)
+
+
+def mt5_file(tmp_path, lines, name="EURUSD_M1_x.csv", head=MT5_HEAD):
+    path = tmp_path / name
+    path.write_text("\n".join([head, *lines]) + "\n", encoding="utf-8")
+    return path
+
+
+def mt5_rows(tmp_path, lines, spec="UTC", first=date(2026, 9, 7), last=date(2026, 9, 11), **kw):
+    return fx.mt5_history("EURUSD", [mt5_file(tmp_path, lines, **kw)], fx.mt5_server_time(spec), first, last)
+
+
+def test_mt5_bar_becomes_a_bid_row_with_the_ask_one_spread_above(tmp_path):
+    out = mt5_rows(tmp_path, ["2026.09.07\t10:00:00\t1.10000\t1.10050\t1.09990\t1.10020\t42\t0\t12"])
+    open_ms = int(datetime(2026, 9, 7, 10, tzinfo=UTC).timestamp()) * 1000
+    assert out == [[open_ms, "1.10000", "1.10050", "1.09990", "1.10020", 42.0, open_ms + 59_999,
+                    "1.10012", "1.10062", "1.10002", "1.10032"]]
+
+
+@pytest.mark.parametrize("spec,stamp", [
+    ("UTC+3", "2026.09.07\t13:00:00"),   # fixed offset
+    ("UTC-5", "2026.09.07\t05:00:00"),
+    ("NY+7", "2026.09.07\t13:00:00"),    # New York is UTC-4 in September: NY 06:00 = 10:00 UTC
+    ("NY+7", "2026.12.07\t12:00:00"),    # and UTC-5 in December: NY 05:00 = 10:00 UTC
+])
+def test_mt5_server_time_is_converted_to_utc(tmp_path, spec, stamp):
+    out = mt5_rows(tmp_path, [f"{stamp}\t1.1\t1.1\t1.1\t1.1\t1\t0\t10"], spec=spec, last=date(2026, 12, 31))
+    assert datetime.fromtimestamp(out[0][0] / 1000, UTC).hour == 10
+    assert datetime.fromtimestamp(out[0][0] / 1000, UTC).day == 7
+
+
+@pytest.mark.parametrize("spec", ["", "EET", "UTC+", "UTC2", "NY", "UTC+2.5", "UTC+15", "NY+x"])
+def test_mt5_server_time_refuses_what_it_cannot_read(spec):
+    with pytest.raises(ValueError):
+        fx.mt5_server_time(spec)
+
+
+def test_mt5_rows_outside_the_session_or_the_period_are_dropped_and_rows_are_sorted(tmp_path):
+    bar = "\t1.1\t1.1\t1.1\t1.1\t1\t0\t10"
+    out = mt5_rows(tmp_path, ["2026.09.08\t10:00:00" + bar, "2026.09.07\t10:00:00" + bar,
+                              "2026.09.12\t10:00:00" + bar,     # Saturday: closed
+                              "2026.09.14\t10:00:00" + bar])    # after the period
+    assert [datetime.fromtimestamp(r[0] / 1000, UTC).day for r in out] == [7, 8]
+
+
+@pytest.mark.parametrize("line", [
+    "2026.09.07\t10:00:00\t1.1\t1.0\t1.1\t1.1\t1\t0\t10",      # high below the open
+    "2026.09.07\t10:00:00\t0\t0\t0\t0\t1\t0\t10",              # no price
+    "2026.09.07\t10:00:00\t1.1\t1.1\t1.1\t1.1\t1\t0\t-1",      # negative spread
+    "2026.09.07\t10:00:00\t1.1\t1.1\t1.1\t1.1\t1\t0\t1.5",     # spread is not whole points
+    "2026.09.07\t10:00:30\t1.1\t1.1\t1.1\t1.1\t1\t0\t10",      # not a whole minute
+    "2026.09.07\t10:00:00\t1.1\t1.1\t1.1\t1.1\t1\t0",          # a column short
+    "2026.09.07\t10:00:00\tNaN\tNaN\tNaN\tNaN\t1\t0\t10",
+    "07/09/2026\t10:00:00\t1.1\t1.1\t1.1\t1.1\t1\t0\t10",      # another date layout
+])
+def test_mt5_bad_bar_stops_the_run(tmp_path, line):
+    with pytest.raises(ValueError):
+        mt5_rows(tmp_path, [line])
+
+
+def test_mt5_unexpected_header_or_repeated_minute_or_no_file_stops_the_run(tmp_path):
+    bar = "2026.09.07\t10:00:00\t1.1\t1.1\t1.1\t1.1\t1\t0\t10"
+    with pytest.raises(ValueError, match="header"):
+        mt5_rows(tmp_path, [bar], head="Date,Time,Open,High,Low,Close,Volume")
+    with pytest.raises(ValueError, match="twice"):
+        mt5_rows(tmp_path, [bar, bar])
+    with pytest.raises(ValueError, match="no MetaTrader 5 export"):
+        fx.mt5_history("EURUSD", [], fx.mt5_server_time("UTC"), date(2026, 9, 7), date(2026, 9, 8))
+    with pytest.raises(ValueError, match="universe"):
+        fx.mt5_history("USDJPY", [tmp_path / "x"], fx.mt5_server_time("UTC"), date(2026, 9, 7), date(2026, 9, 8))
+
+
+def test_mt5_zero_spread_minutes_are_counted(tmp_path):
+    out = mt5_rows(tmp_path, ["2026.09.07\t10:00:00\t1.1\t1.1\t1.1\t1.1\t1\t0\t0",
+                              "2026.09.07\t10:01:00\t1.1\t1.1\t1.1\t1.1\t1\t0\t7"])
+    assert fx.zero_spread_minutes(out) == 1
+
+
+@pytest.mark.parametrize("argv", [
+    [],                                                  # no source
+    ["--cache", "C", "--mt5-dir", "M", "--mt5-server-time", "UTC"],   # two sources
+    ["--mt5-dir", "M"],                                  # the server clock is never assumed
+    ["--cache", "C", "--mt5-server-time", "UTC"],
+    ["--mt5-dir", "M", "--mt5-server-time", "EET"],
+])
+def test_main_refuses_an_unclear_history_source(tmp_path, argv, capsys):
+    argv = [str(tmp_path / a) if a in ("C", "M") else a for a in argv]
+    with pytest.raises(SystemExit) as stop:
+        fx.main([*argv, "--first", "2026-09-07", "--last", "2026-09-08"], opener=lambda url: pytest.fail("no download"))
+    assert stop.value.code == 2
+
+
+def test_main_refuses_an_mt5_directory_inside_the_repository():
+    with pytest.raises(SystemExit):
+        fx.main(["--mt5-dir", str(Path(fx.__file__).resolve().parents[1] / "data"), "--mt5-server-time", "UTC",
+                 "--first", "2026-09-07", "--last", "2026-09-08"])
+
+
+def test_main_runs_the_comparison_on_an_mt5_export(tmp_path, monkeypatch, capsys):
+    start = datetime(2026, 9, 7, 3)   # server time UTC+3 = 00:00 UTC
+    lines = [f"{(start + timedelta(minutes=n)):%Y.%m.%d\t%H:%M:%S}\t1.10000\t1.10010\t1.09990\t1.10000\t5\t0\t{0 if n == 0 else 9}"
+             for n in range(600)]
+    mt5_file(tmp_path, lines, name="EURUSD_M1_202609070000_202609071000.csv")
+    seen = {}
+
+    def fake_compare(data, windows, step, **kw):
+        seen["data"] = data
+        return {"windows": windows, "step_minutes": step, "dataset": {"dataset_sha256": "0" * 64}, "table": {}}
+
+    monkeypatch.setattr(fx, "compare", fake_compare)
+    out = tmp_path / "out.json"
+    assert fx.main(["--mt5-dir", str(tmp_path), "--mt5-server-time", "UTC+3", "--symbols", "EURUSD",
+                    "--first", "2026-09-07", "--last", "2026-09-07", "--output", str(out)],
+                   opener=lambda url: pytest.fail("no download")) == 0
+    assert len(seen["data"]["EURUSD"]) == 600
+    assert seen["data"]["EURUSD"][0][0] == int(datetime(2026, 9, 7, tzinfo=UTC).timestamp()) * 1000
+    period = json.loads(out.read_text(encoding="utf-8"))["period"]
+    assert period["source"].startswith("MetaTrader 5 export (server time UTC+3")
+    assert period["zero_spread_minutes"] == {"EURUSD": 1}
+    assert "1 minute(s) with a spread of zero" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- re-audit (2026-11-13): R-1 pins, R-2, R-3
+
+
+def test_risk_engine_is_handed_the_marked_equity_so_an_open_loss_counts_in_the_drawdown():
+    # re-audit R-1a: a 728 loss is realized and GBPUSD then carries an open loss; only the MARKED equity is far enough
+    # below the peak for the drawdown gate to refuse the last order
+    start = datetime(2026, 10, 28, 20, 0, tzinfo=UTC)
+    data = {"EURUSD": rows(500, start, lambda i: 1.10 if i < 205 else 1.20),
+            "GBPUSD": rows(500, start, lambda i: 1.30 if i < 250 else 1.20)}
+    acts = ["SELL:LOW", "HOLD", "BUY", "HOLD", "HOLD", "HOLD", "HOLD", "BUY:MEDIUM", "HOLD", "HOLD", "BUY:HIGH"]
+    result = fx.replay(data, step=15, brain_factory=script(*acts))
+    assert [t.symbol for t in result.open_trades] == ["GBPUSD"]
+    assert result.buy_rejections == {"DRAWDOWN_RESTRICT_NEW_RISK": 1}
+
+
+def test_a_margin_level_of_exactly_100_percent_stops_out_and_a_hair_above_does_not():
+    # re-audit R-1d: a 1000 short at 1.10 on a book of 5500 (margin 550). With the ASK at 6.05 the equity is 550
+    def at(bid):
+        spike = rows(400, price=lambda i: 1.10 if i < 230 else bid)
+        return fx.replay({"EURUSD": spike}, step=15, brain_factory=script("SELL"), capital=D("5500"))
+
+    assert at(6.0499).stop_outs == 1 and at(6.0499).exit_reasons == {"STOP_OUT": 1}
+    assert at(6.0498).stop_outs == 0 and at(6.0498).trades == []
+
+
+def test_the_cost_gate_reads_the_decision_candle_s_spread_never_the_fill_candle_s():
+    # re-audit R-1h: the BUY is decided on row 2389 and would fill at row 2390's open
+    def with_wide_spread_at(index):
+        data = rows(42 * 60, datetime(2026, 10, 26, 0, 0, tzinfo=UTC), lambda i: 1.10 + 0.0005 * ((i // 30) % 2))
+        data[index][7:] = [f"{float(data[index][1]) + 0.001:.5f}"] * 4
+        skip = ["HOLD"] * ((2400 - 200) // 15)
+        return fx.replay({"EURUSD": data}, step=15, brain_factory=script(*skip, "BUY"), cost_gate=3)
+
+    later = with_wide_spread_at(2390)                    # not known at the decision: the order goes through
+    assert later.buy_rejections == {} and len(later.open_trades) == 1
+    known = with_wide_spread_at(2389)
+    assert known.buy_rejections == {"EXPECTED_MOVE_BELOW_COST": 1} and known.open_trades == []
+
+
+def test_the_brain_sees_nothing_newer_than_the_decision_candle_and_fills_come_from_the_next_open(monkeypatch):
+    # re-audit R-1q, R-1r: on a rising market every row has its own price, so the row a price came from is known
+    data = rows(400, price=lambda i: 1.10 + 0.00001 * i)
+    newest = []
+    original = fx.bt._WindowFeed.candles
+
+    def candles(self, *args, **kw):
+        out = original(self, *args, **kw)
+        newest.append((int(out[-1][0]) - int(data[0][0])) // 60_000)
+        assert all(len(candle) == 7 for candle in out)                  # BID candles only: no ASK column
+        return out
+
+    monkeypatch.setattr(fx.bt._WindowFeed, "candles", candles)
+    [trade] = run(data, "BUY", "SELL").trades
+    assert newest[0] == 199 and max(newest) <= 395 and set(newest) <= set(range(199, 400, 15))
+    assert trade.entry_price == D("1.10210")             # the ASK open of row 200, not row 199's close
+    assert trade.exit_price == D("1.10215")              # the BID open of row 215
+
+
+def test_a_short_is_refused_by_the_daily_loss_limit_exactly_as_a_long_is():
+    # re-audit R-1m: the same book as the long's test above; the new order is a short
+    losing = pair(400, lambda i: 1.10 if i < 205 else 1.50, lambda i: 1.30)
+    result = fx.replay(losing, step=15, brain_factory=script("SELL", "HOLD", "HOLD", "SELL:MEDIUM"))
+    assert [t.symbol for t in result.open_trades] == ["EURUSD"]
+    assert result.buy_rejections == {"DAILY_LOSS_LIMIT_BREACHED": 1}
+
+
+def test_the_drawdown_sees_a_dip_that_falls_between_two_decisions():
+    # re-audit R-1k: decisions every 60 minutes, a 20-minute dip of about 9 % in between
+    dip = rows(700, price=lambda i: 1.10 if not 270 <= i < 290 else 1.00)
+    result = fx.replay({"EURUSD": dip}, step=60, brain_factory=script("BUY"))
+    assert D("181") < result.max_drawdown < D("183")
+
+
+def test_a_short_s_open_loss_is_marked_at_the_ask_and_a_long_s_at_the_bid():
+    # re-audit R-1y: the price each side would close at
+    def held(side):
+        return fx._Open("EURUSD", side, "HIGH", D("1000"), D("1.10"), D("550"), D("0"), D("0"), D("0"), "", 0, D("80"))
+
+    assert held("SHORT").unrealized(D("1.20"), D("1.21")) == D("-110")
+    assert held("LONG").unrealized(D("1.20"), D("1.21")) == D("100")
+
+
+def test_a_failed_download_write_leaves_no_file_under_the_final_name(tmp_path, monkeypatch):
+    # re-audit R-1t: the day file appears under its name only by an atomic rename
+    def broken(self, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(fx.Path, "replace", broken)
+    with pytest.raises(OSError):
+        fx.fetch_day("EURUSD", date(2026, 9, 7), "BID", tmp_path, lambda url: bi5([(0, 110000, 110000, 110000, 110000, 1.0)]))
+    assert not (tmp_path / "EURUSD" / "2026-09-07_BID.bi5").exists()
+
+
+@pytest.mark.parametrize("after", [1.00, 1.20])
+def test_a_new_position_is_never_marked_at_a_price_from_before_its_fill(after):
+    # re-audit R-2: the price jumps between the decision candle and the fill candle and never moves again; the
+    # position has lost only its spread (1818.18 x 0.0001), whichever way the jump went
+    result = run(rows(400, price=lambda i: 1.10 if i < 200 else after), "BUY")
+    assert len(result.open_trades) == 1 and D("0.18") < result.max_drawdown < D("0.19")
+
+
+def test_the_entry_fee_leaves_the_equity_when_it_leaves_the_cash():
+    # re-audit R-3: the runtime's book equity is cash + margin + open P&L
+    result = run(rows(400), "SELL", commission_rate="0.001")
+    [held] = result.open_trades
+    assert held.entry_fee > 0 and result.equity == D("10000") - held.entry_fee
+    assert result.cash + held.cost / 2 == result.equity
+    closed = run(rows(400), "SELL", "BUY", commission_rate="0.001")
+    assert closed.open_trades == [] and closed.equity == closed.cash == D("10000") + sum(t.net for t in closed.trades)

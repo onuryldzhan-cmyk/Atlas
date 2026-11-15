@@ -983,6 +983,7 @@ class ExecutionManager:
                 restored = store.load(
                     expected_policy_version=self.risk_engine.policy.version,
                     today_utc=today,
+                    **self._depleted_equity_kwargs(),
                 )
             except Exception:
                 # _derive_risk_state reloads and fails closed with its own
@@ -1012,7 +1013,7 @@ class ExecutionManager:
             equity_refusal: str | None = "EQUITY_UNREADABLE"
             try:
                 equity = Decimal(str(self.portfolio_foundation.snapshot()["equity"]))
-                if not equity.is_finite() or equity <= 0:
+                if not equity.is_finite() or (equity <= 0 and not self._non_positive_equity_accountable()):
                     equity_refusal = (
                         "EQUITY_NOT_FINITE" if not equity.is_finite() else "EQUITY_NOT_POSITIVE"
                     )
@@ -1057,7 +1058,10 @@ class ExecutionManager:
                 return
 
             try:
-                rolled = store.rollover(restored, today_utc=today, current_equity=equity)
+                rolled = store.rollover(
+                    restored, today_utc=today, current_equity=equity,
+                    **self._depleted_equity_kwargs(),
+                )
             except Exception as exc:
                 # save() replaces the file atomically; a failure leaves the
                 # previous day on disk and the next request retries.
@@ -3343,6 +3347,7 @@ class ExecutionManager:
         restored = self.risk_state_store.load(
             expected_policy_version=self.risk_engine.policy.version,
             today_utc=datetime.now(UTC).date(),
+            **self._depleted_equity_kwargs(),
         )
 
         # Phase-2 C1: one valuation snapshot per decision. Under the owner's
@@ -3381,7 +3386,35 @@ class ExecutionManager:
             accounting_day_utc=restored.accounting_day_utc.isoformat(),
             policy_version=restored.policy_version,
             unrealized_pnl=unrealized_pnl,
+            account_depleted=restored.depleted,
         )
+
+    def _non_positive_equity_accountable(self) -> bool:
+        """T029-F1 (owner 2026-11-13: 'Hepsini kapat, eksiyi kaydet, kilitle').
+
+        Only a leveraged (margin) book can lose more than it holds, so only there is an equity at or below zero
+        a figure to record: the exits still settle, the negative equity is booked as it is, and RiskEngine
+        refuses every new risk (ACCOUNT_DEPLETED) until the owner bootstraps a new book. In a cash book
+        (leverage 1) such a figure stays what it always was - not accountable - and fails closed. An unreadable
+        book answers False.
+        """
+        foundation = self.portfolio_foundation
+        if foundation is None:
+            return False
+        try:
+            leverage = foundation.snapshot()["leverage"]
+        except Exception:
+            return False
+        return ExecutionManager._leverage_above_one(leverage)
+
+    @staticmethod
+    def _leverage_above_one(leverage: Any) -> bool:
+        return isinstance(leverage, int) and not isinstance(leverage, bool) and leverage > 1
+
+    def _depleted_equity_kwargs(self) -> dict[str, bool]:
+        """The risk-state store's flag for a leveraged book; nothing at all for a cash book, whose store is
+        called exactly as it always was (and so still refuses a non-positive equity)."""
+        return {"allow_non_positive_equity": True} if self._non_positive_equity_accountable() else {}
 
     def _valuation_snapshot(self, restored: Any) -> Any:
         """Phase-2 C1 ValuationSnapshot of the durable book, or None.
@@ -4733,9 +4766,14 @@ class ExecutionManager:
 
         today = datetime.now(UTC).date()
         try:
+            # T029-F1: the figures being booked say themselves whether their book is leveraged (the recovery
+            # tool books through this hook with no foundation attached).
+            depleted_ok = self._non_positive_equity_accountable() or self._leverage_above_one(after.get("leverage"))
+            store_kwargs = {"allow_non_positive_equity": True} if depleted_ok else {}
             restored = store.load(
                 expected_policy_version=self.risk_engine.policy.version,
                 today_utc=today,
+                **store_kwargs,
             )
             if restored.accounting_day_utc != today:
                 raise ValueError("RISK_ACCOUNTING_DAY_NOT_CURRENT")
@@ -4761,7 +4799,7 @@ class ExecutionManager:
                 realized = gross - exit_fee - released_entry_fees
                 realized_daily_pnl = restored.realized_daily_pnl + realized
             equity = Decimal(str(after["equity"]))
-            if not realized.is_finite() or not equity.is_finite() or equity <= 0:
+            if not realized.is_finite() or not equity.is_finite() or (equity <= 0 and not depleted_ok):
                 raise ValueError("DURABLE_FIGURES_NOT_ACCOUNTABLE")
             # Constructing the state validates it (finite, positive equity,
             # peak >= current) before anything is written.
@@ -4771,6 +4809,7 @@ class ExecutionManager:
                 max(restored.peak_equity, equity),
                 equity,
                 restored.policy_version,
+                restored.depleted,   # the latch is carried, never cleared
             )
 
             prepared_id = None
@@ -4805,7 +4844,7 @@ class ExecutionManager:
                 self.stats["audit_events_written"] += 1
                 prepared_id = prepared.event_id
 
-            store.save(updated)
+            store.save(updated, **store_kwargs)
         except Exception as exc:
             self._record_error(
                 phase="risk_accounting_realized_pnl", error=exc, request=request,

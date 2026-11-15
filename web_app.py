@@ -1298,16 +1298,28 @@ def _risk_accounting_payload(
 
     # JsonRiskStateStore.load is a plain file read with validation; it
     # never rolls or repairs anything.
+    # T029-F1 (Task 031): a leveraged book's state may carry an equity at or below zero; it is shown as
+    # ACCOUNT_DEPLETED, not as an invalid file. A cash book's store is called exactly as before.
+    load_kwargs: dict[str, bool] = {}
+    try:
+        leverage = _resolve_attr(runtime, "portfolio_foundation").snapshot()["leverage"]
+        if isinstance(leverage, int) and not isinstance(leverage, bool) and leverage > 1:
+            load_kwargs = {"allow_non_positive_equity": True}
+    except Exception:
+        load_kwargs = {}
     try:
         restored = store.load(
             expected_policy_version=policy_version,
             today_utc=today,
+            **load_kwargs,
         )
         accounting_day = restored.accounting_day_utc
         day = {
             "state": "CURRENT" if accounting_day == today else "BEHIND_TODAY",
             "accounting_day_utc": accounting_day.isoformat(),
         }
+        if getattr(restored, "depleted", False) is True:
+            day["state"] = "ACCOUNT_DEPLETED"
     except FileNotFoundError:
         day = {"state": "RISK_STATE_MISSING", "accounting_day_utc": None}
     except (OSError, UnicodeDecodeError) as exc:

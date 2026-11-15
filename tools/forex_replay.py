@@ -14,7 +14,9 @@ rules the runtime has:
 - shorts: a SELL of a pair not held opens a short and a BUY covers it; a short passes the same gates as a long;
 - the risk policy main.py runs: open losses count in the daily-loss limit, capital sleeves are on, and RiskEngine is
   handed the marked equity (realized equity less any open loss) and the open P&L.
-The stop-out and the close-out are checked on every replayed minute and fill at the next minute's open.
+The stop-out and the close-out are checked on every replayed minute, on that minute's closing quotes (a breach
+inside a minute that recovers by its close is not seen). They fill at the next minute's open; when the next minute
+is missing (a gap, or the end of the data) they fill at the triggering minute's own close.
 
 What it is NOT:
 - It is not evidence. No study is registered, so every result is EXPLORATORY and ``evidence_eligible`` is False.
@@ -38,12 +40,25 @@ Known differences from the runtime (independent audit, Task 030), each of which 
 - Sizing is the bucket's ceiling (exposure capital x the bucket's share); whether the runtime sizes every order at
   exactly that is UNKNOWN.
 - Parallel runs (``--jobs``) are not covered by a test.
+- With a commission, the open P&L handed to RiskEngine carries no closing fee (the runtime's valuation nets one).
+- The session rule is applied by the history readers: ``replay`` itself replays every row it is given.
+
+MetaTrader 5 history (``--mt5-dir``, owner 2026-11-13: 'Devam onay hepsi'). The owner's own broker history can
+replace Dukascopy's: MetaTrader 5's "Export Bars" files for M1, one or more ``<PAIR>_M1*.csv`` per pair.
+- The expected layout (tab-separated ``<DATE> <TIME> <OPEN> <HIGH> <LOW> <CLOSE> <TICKVOL> <VOL> <SPREAD>``) has
+  NOT been checked against a file from the owner's terminal: UNKNOWN until one is read. Any other header, an
+  invalid candle or a repeated minute stops the run; nothing is guessed.
+- The ASK candle is the BID candle plus the bar's SPREAD column (in points). Whether that column is the bar's
+  opening, lowest or average spread is UNKNOWN, so spread cost from this source is an approximation. Bars with a
+  spread of zero trade for free; their count is reported.
+- Bar times are the broker's server time. ``--mt5-server-time`` must say what that is; it is never assumed.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import io
 import json
 import logging
@@ -59,6 +74,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from atlas_finance.forex.instruments import FOREX_LEVERAGE, FOREX_UNIVERSE, STOP_OUT_MARGIN_LEVEL
 from atlas_finance.forex.sessions import (
@@ -168,6 +184,72 @@ def history(pair: str, first: date, last: date, cache: Path, opener: Opener = _h
     return rows
 
 
+MT5_HEADER = ["<DATE>", "<TIME>", "<OPEN>", "<HIGH>", "<LOW>", "<CLOSE>", "<TICKVOL>", "<VOL>", "<SPREAD>"]
+MT5_POINT = Decimal("0.00001")   # one point of the four USD-quoted majors (5 decimals)
+_NEW_YORK = ZoneInfo("America/New_York")
+
+
+def mt5_server_time(spec: str) -> Callable[[datetime], datetime]:
+    """Turn a naive server-time stamp into UTC. ``UTC+2`` / ``UTC-5`` / ``UTC`` is a fixed offset; ``NY+7`` is New
+    York time plus a number of hours (the common "midnight at the New York close" server clock)."""
+
+    kind = "UTC" if spec.startswith("UTC") else "NY" if spec.startswith("NY") else ""
+    rest = spec[len(kind):]
+    if not kind or (rest and (rest[0] not in "+-" or not rest[1:].isdigit())) or (kind == "NY" and not rest):
+        raise ValueError(f"--mt5-server-time {spec!r} is not UTC, UTC+N, UTC-N, NY+N or NY-N")
+    shift = timedelta(hours=int(rest)) if rest else timedelta(0)
+    if abs(shift) > timedelta(hours=14):
+        raise ValueError(f"--mt5-server-time {spec!r}: an offset beyond 14 hours is not a clock")
+    if kind == "UTC":
+        return lambda stamp: (stamp - shift).replace(tzinfo=UTC)
+    # The New York wall clock is recovered first; in the hour a clock change repeats or skips, fold 0 is taken.
+    return lambda stamp: (stamp - shift).replace(tzinfo=_NEW_YORK).astimezone(UTC)
+
+
+def mt5_history(pair: str, files: list[Path], to_utc: Callable[[datetime], datetime], first: date, last: date,
+                point: Decimal = MT5_POINT) -> list[list]:
+    """Rows in ``history``'s shape from MetaTrader 5 "Export Bars" M1 files (BID candles and a spread in points).
+    Fails closed: an unexpected header, a malformed or invalid candle, or a repeated minute raises."""
+
+    if pair not in FOREX_UNIVERSE:
+        raise ValueError(f"{pair} is not in the forex universe {FOREX_UNIVERSE}")
+    if not files:
+        raise ValueError(f"no MetaTrader 5 export for {pair}")
+    seen: dict[int, list] = {}
+    for path in files:
+        with open(path, newline="", encoding="utf-8-sig") as handle:
+            reader = csv.reader(handle, delimiter="\t")
+            if next(reader, None) != MT5_HEADER:
+                raise ValueError(f"{path}: the header is not MetaTrader 5's M1 bar export {MT5_HEADER}")
+            for number, record in enumerate(reader, 2):
+                where = f"{path}:{number}"
+                if len(record) != len(MT5_HEADER):
+                    raise ValueError(f"{where}: {len(record)} columns, expected {len(MT5_HEADER)}")
+                try:
+                    stamp = datetime.strptime(f"{record[0]} {record[1]}", "%Y.%m.%d %H:%M:%S")
+                    o, h, low, c = (Decimal(v) for v in record[2:6])
+                    volume, spread = float(record[6]), int(record[8])
+                except (ValueError, ArithmeticError) as error:
+                    raise ValueError(f"{where}: not a bar ({error})") from None
+                if stamp.second or not low.is_finite() or not h.is_finite() or low <= 0 \
+                        or not low <= min(o, c) <= max(o, c) <= h or spread < 0:
+                    raise ValueError(f"{where}: not a valid M1 bar")
+                moment = to_utc(stamp)
+                open_ms = int(moment.timestamp()) * 1000
+                if open_ms in seen:
+                    raise ValueError(f"{where}: the minute {moment.isoformat()} appears twice")
+                if not first <= moment.date() <= last or not is_forex_market_open(moment):
+                    continue
+                gap = spread * point
+                seen[open_ms] = [open_ms, *(f"{v:.5f}" for v in (o, h, low, c)), volume, open_ms + MINUTE_MS - 1,
+                                 *(f"{v + gap:.5f}" for v in (o, h, low, c))]
+    return [seen[key] for key in sorted(seen)]
+
+
+def zero_spread_minutes(rows: list[list]) -> int:
+    return sum(1 for r in rows if Decimal(r[ASK_OPEN]) == Decimal(r[BID_OPEN]))
+
+
 # ---------------------------------------------------------------- replay
 
 
@@ -214,6 +296,7 @@ class _Open:
     entry_ms: int
     confidence: Decimal
     stop: Decimal | None = None
+    opened_unrealized: Decimal = ZERO   # its open P&L at its own fill quotes (the spread and the slippage)
 
     @property
     def notional(self) -> Decimal:
@@ -297,7 +380,7 @@ def replay(data: dict[str, list[list]], *, step: int = 15, brain_factory=None, c
         gross = pos.qty * (fill - pos.entry) if pos.side == "LONG" else pos.qty * (pos.entry - fill)
         realized = gross - pos.fee - fee
         ledger["cash"] += pos.margin + gross - fee
-        ledger["equity"] += realized
+        ledger["equity"] += gross - fee   # the entry fee left the equity at the entry
         ledger["peak"] = max(ledger["peak"], ledger["equity"])
         realized_by_day[day] = realized_by_day.get(day, ZERO) + realized
         result.trades.append(FxTrade(
@@ -310,8 +393,12 @@ def replay(data: dict[str, list[list]], *, step: int = 15, brain_factory=None, c
     def marks(end: int) -> dict[str, tuple[Decimal, Decimal]]:
         return {s: _quotes(data[s][end - 1], False, spread_mult) for s in holdings}
 
-    def floating(quotes: dict[str, tuple[Decimal, Decimal]]) -> dict[str, Decimal]:
-        return {s: p.unrealized(*quotes[s]) for s, p in holdings.items()}
+    def floating(quotes: dict[str, tuple[Decimal, Decimal]], end: int) -> dict[str, Decimal]:
+        """Open P&L on the quotes of row ``end - 1``. A position that filled after that row (at row ``end``'s
+        open) is valued at its own fill quotes, never at a price from before it existed (re-audit R-2)."""
+        mark_ms = int(clock[end - 1][CLOSE_MS])
+        return {s: p.opened_unrealized if p.entry_ms >= mark_ms else p.unrealized(*quotes[s])
+                for s, p in holdings.items()}
 
     def track(unrealized: Decimal) -> None:
         """The worst fall of the marked equity (cash + margin + open P&L) from its own peak."""
@@ -324,9 +411,9 @@ def replay(data: dict[str, list[list]], *, step: int = 15, brain_factory=None, c
         decide). The exit fills at the next minute's open; with no next minute, at that minute's own close."""
         row = clock[end - 1]
         close_ms = int(row[CLOSE_MS])
-        cutoff = datetime.fromtimestamp((close_ms + 1000) / 1000, UTC)
+        cutoff = datetime.fromtimestamp((close_ms + 1) / 1000, UTC)
         quotes = marks(end)
-        unrealized = floating(quotes)
+        unrealized = floating(quotes, end)
         total = sum(unrealized.values(), ZERO)
         used = sum((p.margin for p in holdings.values()), ZERO)
         reason = None
@@ -348,12 +435,12 @@ def replay(data: dict[str, list[list]], *, step: int = 15, brain_factory=None, c
             result.held_over_close += len(holdings)
         track(total)
 
-    def state(day: str, quotes: dict[str, tuple[Decimal, Decimal]]) -> RiskState | None:
+    def state(day: str, quotes: dict[str, tuple[Decimal, Decimal]], end: int) -> RiskState | None:
         """What the runtime hands RiskEngine: marked (never optimistic) equity and the open P&L."""
         positions = tuple(PositionExposure(p.symbol, p.qty, p.entry, p.notional, risk_bucket=p.bucket, side=p.side)
                           for p in holdings.values())
         committed = sum((p.quote_exposure for p in positions), ZERO)
-        unrealized = sum(floating(quotes).values(), ZERO)
+        unrealized = sum(floating(quotes, end).values(), ZERO)
         equity = ledger["equity"] + min(unrealized, ZERO)
         if equity <= 0:
             return None
@@ -377,7 +464,7 @@ def replay(data: dict[str, list[list]], *, step: int = 15, brain_factory=None, c
                         protect(minute)
                 checked = end
                 close_ms = int(clock[end - 1][CLOSE_MS])
-                cutoff = datetime.fromtimestamp((close_ms + 1000) / 1000, UTC)
+                cutoff = datetime.fromtimestamp((close_ms + 1) / 1000, UTC)
                 day, when = cutoff.date().isoformat(), cutoff.isoformat()
                 entry_blocked = is_forex_pre_close(cutoff, PRE_CLOSE_MINUTES) is not False
 
@@ -464,13 +551,13 @@ def replay(data: dict[str, list[list]], *, step: int = 15, brain_factory=None, c
                             amount = min(amount, ledger["equity"] * risk_per_trade / distance)
                     # the margin book: new risk spends only cash less any unrealized loss (Task 025)
                     quotes = marks(end)
-                    spendable = ledger["cash"] + min(sum(floating(quotes).values(), ZERO), ZERO)
+                    spendable = ledger["cash"] + min(sum(floating(quotes, end).values(), ZERO), ZERO)
                     amount = min(amount, spendable * leverage / (1 + commission * leverage))
                     base = (amount / price).quantize(Decimal("0.01"), rounding=ROUND_DOWN) if amount > 0 else ZERO
                     if base <= 0:
                         count(result.buy_rejections, "NO_CASH")
                         continue
-                    current = state(day, quotes)
+                    current = state(day, quotes, end)
                     if current is None:
                         count(result.buy_rejections, "EQUITY_NOT_POSITIVE")
                         continue
@@ -490,10 +577,12 @@ def replay(data: dict[str, list[list]], *, step: int = 15, brain_factory=None, c
                     stop = None
                     if atr_stop and atr:
                         stop = price - atr_stop * atr if side == "LONG" else price + atr_stop * atr
-                    holdings[symbol] = _Open(symbol, side, sizing.value, base, fill, margin, fee,
-                                             base * (ask - bid) / 2, base * quote * slip, when, close_ms,
-                                             confidence, stop)
-                track(sum(floating(marks(end)).values(), ZERO))
+                    ledger["equity"] -= fee   # R-3: the entry fee leaves the equity when it leaves the cash
+                    opened = _Open(symbol, side, sizing.value, base, fill, margin, fee,
+                                   base * (ask - bid) / 2, base * quote * slip, when, close_ms, confidence, stop)
+                    opened.opened_unrealized = opened.unrealized(bid, ask)
+                    holdings[symbol] = opened
+                track(sum(floating(marks(end), end).values(), ZERO))
             for minute in range(checked + 1, length + 1):
                 if holdings:
                     protect(minute)
@@ -621,7 +710,10 @@ def render(result: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None, opener: Opener = _http) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--cache", required=True, help="directory for the downloaded history, outside the repository")
+    parser.add_argument("--cache", help="directory for the downloaded history, outside the repository")
+    parser.add_argument("--mt5-dir", help="directory of MetaTrader 5 'Export Bars' M1 files (<PAIR>_M1*.csv), "
+                                          "outside the repository; replaces the download")
+    parser.add_argument("--mt5-server-time", help="the MetaTrader 5 server clock: UTC, UTC+N, UTC-N, NY+N or NY-N")
     parser.add_argument("--first", required=True, help="first UTC day, YYYY-MM-DD")
     parser.add_argument("--last", required=True, help="last UTC day, YYYY-MM-DD")
     parser.add_argument("--symbols", nargs="+", default=list(FOREX_UNIVERSE))
@@ -631,17 +723,36 @@ def main(argv: list[str] | None = None, opener: Opener = _http) -> int:
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--output", help="write the full result as JSON here (outside the repository)")
     args = parser.parse_args(argv)
-    cache = Path(args.cache).resolve()
+    if bool(args.cache) == bool(args.mt5_dir):
+        parser.error("give exactly one history source: --cache (download) or --mt5-dir (MetaTrader 5 export)")
+    if bool(args.mt5_dir) != bool(args.mt5_server_time):
+        parser.error("--mt5-dir and --mt5-server-time go together; the server clock is never assumed")
+    cache = Path(args.cache or args.mt5_dir).resolve()
     repo = Path(__file__).resolve().parents[1]
     for path in (cache, Path(args.output).resolve() if args.output else None):
         if path is not None and (path == repo or repo in path.parents):
             parser.error("the history cache and the output must be outside the repository (the data is not ours to commit)")
     first, last = date.fromisoformat(args.first), date.fromisoformat(args.last)
-    data = {symbol: history(symbol, first, last, cache, opener) for symbol in args.symbols}
+    if args.mt5_dir:
+        try:
+            to_utc = mt5_server_time(args.mt5_server_time)
+        except ValueError as error:
+            parser.error(str(error))
+        data = {symbol: mt5_history(symbol, sorted(cache.glob(f"{symbol}_M1*.csv")), to_utc, first, last)
+                for symbol in args.symbols}
+        source = f"MetaTrader 5 export (server time {args.mt5_server_time}; ask = bid + SPREAD column)"
+    else:
+        data = {symbol: history(symbol, first, last, cache, opener) for symbol in args.symbols}
+        source = "Dukascopy"
     result = compare(data, args.windows, args.step, jobs=args.jobs, embargo=args.embargo)
-    result["period"] = {"first": args.first, "last": args.last, "symbols": list(args.symbols), "source": "Dukascopy",
-                        "weekdays_without_data": {s: missing_weekdays(rows, first, last) for s, rows in data.items()}}
+    result["period"] = {"first": args.first, "last": args.last, "symbols": list(args.symbols), "source": source,
+                        "weekdays_without_data": {s: missing_weekdays(rows, first, last) for s, rows in data.items()},
+                        "zero_spread_minutes": {s: zero_spread_minutes(rows) for s, rows in data.items()}}
     print(render(result))
+    print(f"source: {source}")
+    for symbol, count in result["period"]["zero_spread_minutes"].items():
+        if count:
+            print(f"WARNING: {symbol}: {count} minute(s) with a spread of zero trade for free")
     for symbol, days in result["period"]["weekdays_without_data"].items():
         if days:
             print(f"{symbol}: no data on {len(days)} weekday(s): {', '.join(days)}")

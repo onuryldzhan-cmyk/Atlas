@@ -19,10 +19,10 @@ Command: `python -m tools.build_rem001_gate1_maps state --write`
 
 | field | value |
 | --- | --- |
-| generated_from_commit | `49edbac13388229efb7cbdb8a4ded76fadc03b81` |
-| generated_from_tree | `e57aa425f1eb543c42d59b6ef75b3f523f95abaa` |
+| generated_from_commit | `93bdd3c4a99aeab1b6098cfffe497eb0a322299e` |
+| generated_from_tree | `02fd85f13474e0a1b776617f66dfe2d4566b04c6` |
 | tracked_working_tree_clean | False |
-| modified_tracked_paths_at_generation | ['ackaging/REM-001_RUNTIME_CONSTRUCTION_PATHS.md', 'packaging/REM-001_STATE_AUTHORITY_MAP.md'] |
+| modified_tracked_paths_at_generation | ['core/risk_engine.py', 'core/risk_state_store.py', 'ore/execution_manager.py', 'packaging/REM-001_RUNTIME_CONSTRUCTION_PATHS.md', 'packaging/REM-001_STATE_AUTHORITY_MAP.md', 'tests/test_task029_review_fixes.py', 'tests/test_task030_forex_replay.py', 'tools/forex_replay.py', 'tools/reconcile_execution_authorities.py', 'web_app.py'] |
 
 ## What this artifact is, and what it is not
 
@@ -189,7 +189,7 @@ nothing is inferred from an absence.
 | `core/durable_append_contract.py` | FSYNC | 380 | `DurableAppendWriter::_resolve_failure` |
 | `core/durable_append_contract.py` | FSYNC | 426 | `DurableAppendWriter::_write_marker` |
 | `core/execution_idempotency_store.py` | UNLINK | 878 | `ExecutionIdempotencyStore::reset` |
-| `core/execution_manager.py` | ATOMIC_REPLACE | 7193 | `ExecutionManager::_normalize_confidence` |
+| `core/execution_manager.py` | ATOMIC_REPLACE | 7232 | `ExecutionManager::_normalize_confidence` |
 | `core/execution_models.py` | ATOMIC_REPLACE | 96 | `normalize_timestamp` |
 | `core/execution_portfolio_foundation.py` | ATOMIC_REPLACE | 104 | `_utc` |
 | `core/execution_portfolio_foundation.py` | FSYNC | 241 | `FinancialStateStore::save` |
@@ -212,10 +212,10 @@ nothing is inferred from an absence.
 | `core/position_risk_buckets.py` | FSYNC | 81 | `PositionRiskBucketStore::record` |
 | `core/position_risk_buckets.py` | PATH_WRITE_TEXT | 107 | `repair_unfinished_tail` |
 | `core/position_risk_buckets.py` | PATH_WRITE_TEXT | 108 | `repair_unfinished_tail` |
-| `core/risk_state_store.py` | JSON_DUMP | 98 | `JsonRiskStateStore::save` |
-| `core/risk_state_store.py` | FSYNC | 99 | `JsonRiskStateStore::save` |
-| `core/risk_state_store.py` | ATOMIC_REPLACE | 100 | `JsonRiskStateStore::save` |
-| `core/risk_state_store.py` | UNLINK | 103 | `JsonRiskStateStore::save` |
+| `core/risk_state_store.py` | JSON_DUMP | 131 | `JsonRiskStateStore::save` |
+| `core/risk_state_store.py` | FSYNC | 132 | `JsonRiskStateStore::save` |
+| `core/risk_state_store.py` | ATOMIC_REPLACE | 133 | `JsonRiskStateStore::save` |
+| `core/risk_state_store.py` | UNLINK | 136 | `JsonRiskStateStore::save` |
 | `data_layer/evidence_store.py` | ATOMIC_REPLACE | 288 | `_utc_text` |
 | `data_layer/evidence_store.py` | ATOMIC_REPLACE | 882 | `EvidenceStore::sources_for` |
 | `data_layer/migrations.py` | ATOMIC_REPLACE | 146 | `apply_migrations` |

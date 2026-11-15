@@ -305,11 +305,6 @@ def test_one_alert_failing_never_costs_the_other(forex_app, monkeypatch, caplog)
     assert [e["symbols"] for e in events(forex_app, "EXIT_GUARD_EXIT_NOT_EXECUTED")] == [{"EURUSD": "REJECTED"}]
 
 
-@pytest.mark.xfail(strict=True, reason="T029-F1 (HIGH, open, owner decision required): when a close leaves the "
-                                       "book's equity at or below zero, risk accounting refuses the figures "
-                                       "(DURABLE_FIGURES_NOT_ACCOUNTABLE) and the runtime halts fail-closed with "
-                                       "the other positions open. Registry v5.112 records it; Task 029 does not "
-                                       "claim to fix it.")
 def test_open_finding_a_blow_out_past_zero_equity_should_still_close_everything(forex_app):
     open_long_and_short(forex_app)                                  # 1000 GBPUSD short at 1.30
     candles_at(forex_app, WEDNESDAY, {"EURUSD": 1.08, "GBPUSD": 13.0})

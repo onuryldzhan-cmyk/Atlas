@@ -669,8 +669,13 @@ class RiskState:
     policy_version: str = ""
     # Mark-to-market P&L of open positions; None = not known (never guessed as 0).
     unrealized_pnl: Decimal | None = None
+    # T029-F1: the durable record's latch - an equity at or below zero was booked once. New risk is refused for
+    # good, whatever the equity is now.
+    account_depleted: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.account_depleted, bool):
+            raise ValueError("account_depleted must be a bool")
         if self.unrealized_pnl is not None:
             if isinstance(self.unrealized_pnl, float):
                 raise ValueError("unrealized_pnl must not be float")
@@ -680,7 +685,17 @@ class RiskState:
             object.__setattr__(self, "unrealized_pnl", u)
         committed = decimal_value(self.committed_quote, "committed_quote")
         peak = decimal_value(self.peak_equity, "peak_equity")
-        current = decimal_value(self.current_equity, "current_equity")
+        # T029-F1 (owner 2026-11-13): the current equity may be at or below zero (a leveraged book can lose more
+        # than it holds). It is still never a float and never non-finite; new risk is then refused
+        # ACCOUNT_DEPLETED and a reduction is still decided.
+        if isinstance(self.current_equity, (bool, float)):
+            raise ValueError("current_equity must be a Decimal-compatible non-float value")
+        try:
+            current = self.current_equity if isinstance(self.current_equity, Decimal) else Decimal(str(self.current_equity))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise ValueError("current_equity is not a valid decimal") from exc
+        if not current.is_finite():
+            raise ValueError("current_equity must be finite")
         if isinstance(self.realized_daily_pnl, float):
             raise ValueError("realized_daily_pnl must not be float")
         try:
@@ -697,7 +712,7 @@ class RiskState:
                 datetime.strptime(self.accounting_day_utc, "%Y-%m-%d")
             except (TypeError, ValueError) as exc:
                 raise ValueError("valid UTC accounting day is required") from exc
-            if peak <= ZERO or current <= ZERO or current > peak:
+            if peak <= ZERO or current > peak:
                 raise ValueError("restored equity state is inconsistent")
             if not self.policy_version:
                 raise ValueError("restored policy version is required")
@@ -1029,6 +1044,11 @@ class RiskEngine:
             return reject("NON_RISK_REDUCING_COVER" if side == "SHORT" else "NON_RISK_REDUCING_SELL")
         if side == "SHORT" and not self.policy.shorts_enabled:
             return reject("SHORT_NOT_PERMITTED")
+        # T029-F1 (owner 2026-11-13: 'Hepsini kapat, eksiyi kaydet, kilitle'): an account whose equity is at or
+        # below zero, or ever was booked there, takes no new risk, whatever the other gates would say. Reductions were
+        # decided above.
+        if state.account_depleted or state.current_equity <= ZERO:
+            return reject("ACCOUNT_DEPLETED", detail={"current_equity": _fmt(state.current_equity)})
 
         # New or increasing risk: CRITICAL is a valid upstream state that has
         # no executable bucket by policy, so it is rejected on its own terms
